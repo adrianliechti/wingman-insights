@@ -134,6 +134,52 @@ func (s *Store) QueryCustomActivity(ctx context.Context, from, to time.Time, f F
 	return rows, nil
 }
 
+const mcpToolWrapperPattern = `^mcp__[A-Za-z0-9_-]{1,16}__[A-Za-z0-9_-]{1,28}_[a-f0-9]{8}$`
+
+// Match browser wrappers to observed protocol names within the same server and
+// plugin. The browser slug is lossy, so verify the full alias using the same
+// FNV-1a variant as Wingman Chat's mcpToolName. Its slug replaces each UTF-16
+// code unit outside the allowed alphabet, so supplementary characters take two underscores.
+const activityToolGroups = `, tool_facts AS (
+	SELECT * REPLACE (
+		CASE WHEN activity_type = 'connector' AND regexp_matches(entity_id, '` + mcpToolWrapperPattern + `')
+			THEN COALESCE(NULLIF(attributes ->> '$."mcp.tool.name"', ''), entity_id)
+			ELSE entity_id END AS entity_id,
+		CASE WHEN activity_type = 'connector' THEN '' ELSE agent_kind END AS agent_kind
+	) FROM facts
+), mcp_wrappers AS (
+	SELECT DISTINCT server, plugin_id, entity_id AS wrapper
+	FROM tool_facts
+	WHERE activity_type = 'connector' AND server != '' AND regexp_matches(entity_id, '` + mcpToolWrapperPattern + `')
+), mcp_names AS (
+	SELECT DISTINCT tool_facts.server, tool_facts.plugin_id, tool_facts.entity_id AS tool_name
+	FROM tool_facts SEMI JOIN mcp_wrappers USING (server, plugin_id)
+	WHERE activity_type = 'connector' AND NOT regexp_matches(entity_id, '` + mcpToolWrapperPattern + `')
+), mcp_aliases AS (
+	SELECT server, plugin_id, tool_name,
+		'mcp__' || left(regexp_replace(regexp_replace(server, '[\x{10000}-\x{10FFFF}]', '__', 'g'), '[^A-Za-z0-9_-]', '_', 'g'), 16) || '__' ||
+		left(regexp_replace(regexp_replace(tool_name, '[\x{10000}-\x{10FFFF}]', '__', 'g'), '[^A-Za-z0-9_-]', '_', 'g'), 28) || '_' ||
+		lower(lpad(hex(list_reduce(
+			string_split(to_json([server, tool_name])::VARCHAR, ''),
+			lambda hash, ch: (xor(hash, unicode(ch)) * 16777619) & 4294967295,
+			2166136261::BIGINT
+		)), 8, '0')) AS wrapper
+	FROM mcp_names
+), mcp_matches AS (
+	SELECT server, plugin_id, wrapper, min(tool_name) AS tool_name
+	FROM mcp_aliases INNER JOIN mcp_wrappers USING (server, plugin_id, wrapper)
+	GROUP BY server, plugin_id, wrapper HAVING COUNT(*) = 1
+), grouped AS (
+	SELECT tool_facts.* REPLACE (
+		CASE WHEN activity_type = 'connector' THEN COALESCE(mcp_matches.tool_name, entity_id)
+			ELSE activity_name END AS activity_name,
+		COALESCE(mcp_matches.tool_name, entity_id) AS entity_id
+	)
+	FROM tool_facts LEFT JOIN mcp_matches
+		ON activity_type = 'connector' AND tool_facts.server = mcp_matches.server
+		AND tool_facts.plugin_id = mcp_matches.plugin_id AND entity_id = wrapper
+)`
+
 func (s *Store) queryActivity(ctx context.Context, from, to time.Time, f Filter, grouping string) ([]ActivityRow, error) {
 	cte, args := activityCTE(from, to, f)
 	switch grouping {
@@ -154,7 +200,7 @@ func (s *Store) queryActivity(ctx context.Context, from, to time.Time, f Filter,
 				(activity_type = 'agent' AND agent_kind = 'configured')
 				OR (activity_type = 'skill' AND skill_source = 'personal')))`
 	default:
-		cte += `, grouped AS (SELECT * FROM facts)`
+		cte += activityToolGroups
 	}
 	rows, err := s.db.QueryContext(ctx, cte+`
 		SELECT activity_type, arg_max(activity_name, time), server, COUNT(*),

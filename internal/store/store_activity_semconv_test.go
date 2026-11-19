@@ -79,3 +79,57 @@ func TestActivityStandardAttributesAndLegacyHistory(t *testing.T) {
 		t.Fatalf("summary includes caller or duplicate skills: %+v", summary)
 	}
 }
+
+func TestActivityMergesMCPAliasesBeforeAggregating(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	const name = "search🗂_documents_with_a_long_name"
+	const wrapper = "mcp__files__search___documents_with_a_lo_da1c5a67"
+	// A different tool whose browser alias has the same shortened slug.
+	const otherName = "search___documents_with_a_long_name"
+	const otherWrapper = "mcp__files__search___documents_with_a_lo_542b2a95"
+	span := func(id, tool, server, plugin string) SpanRow {
+		return SpanRow{ReceivedAt: now, Time: now, TraceID: "trace", SpanID: id, ToolName: tool,
+			UserID: "alice", SessionID: "conversation", Status: "ok", Duration: 1,
+			Attributes: map[string]string{"gen_ai.tool.name": tool, "wingman.mcp.server.id": server, "wingman.plugin.id": plugin}}
+	}
+	wrapped := span("wrapped", wrapper, "files", "")
+	wrapped.Attributes["wingman.agent.kind"] = "configured"
+	legacy := span("legacy", wrapper, "files", "")
+	legacy.Attributes["mcp.tool.name"] = name
+	legacy.Status, legacy.Duration = "error", 7
+	standard := span("standard", name, "files", "")
+	standard.UserID, standard.Duration, standard.Time = "bob", 4, now.Add(time.Second)
+	spans := []SpanRow{wrapped, legacy, standard,
+		span("same-slug", otherName, "files", ""), span("same-slug-wrapper", otherWrapper, "files", ""),
+		span("different-server", name, "other-files", ""), span("different-plugin", name, "files", "office"),
+		span("unmatched", "mcp__files__read_b49a914c", "files", ""),
+	}
+	if err := s.InsertSpans(ctx, spans); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.QueryActivity(ctx, now.Add(-time.Minute), now.Add(time.Minute), Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 5 {
+		t.Fatalf("want five tools across server and plugin scopes: %+v", rows)
+	}
+	byIdentity := map[[3]string]ActivityRow{}
+	for _, row := range rows {
+		byIdentity[[3]string{row.Server, row.PluginID, row.EntityID}] = row
+	}
+	row := byIdentity[[3]string{"files", "", name}]
+	if row.Name != name || row.Type != "connector" || row.Count != 3 || row.Users != 2 ||
+		row.Conversations != 1 || row.AvgDuration != 4 || row.SuccessCount != 2 ||
+		row.ErrorCount != 1 || !row.LastSeen.Equal(standard.Time) {
+		t.Fatalf("merged MCP tool: %+v", row)
+	}
+	if byIdentity[[3]string{"files", "", otherName}].Count != 2 ||
+		byIdentity[[3]string{"other-files", "", name}].Count != 1 ||
+		byIdentity[[3]string{"files", "office", name}].Count != 1 ||
+		byIdentity[[3]string{"files", "", "mcp__files__read_b49a914c"}].Count != 1 {
+		t.Fatalf("other tool identities: %+v", rows)
+	}
+}

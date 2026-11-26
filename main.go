@@ -21,10 +21,12 @@ import (
 )
 
 func main() {
+	startup := time.Now()
 	s, err := store.New()
 	if err != nil {
 		log.Fatalf("init store: %v", err)
 	}
+	log.Printf("startup: store ready in %s", time.Since(startup).Round(time.Millisecond))
 	// Closed last (deferred LIFO, after the server has drained below) so DuckDB
 	// flushes its WAL and closes the file intact — a hard kill mid-write can
 	// corrupt the database.
@@ -43,12 +45,14 @@ func main() {
 		// so early lookups don't start a crawl), and Graph is only crawled once
 		// that snapshot is older than the refresh interval.
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		seedStart := time.Now()
 		recs, synced, err := s.DirectorySnapshot(ctx)
 		cancel()
 		if err != nil {
 			log.Printf("directory: load persisted snapshot failed: %v", err)
 		} else {
 			dir.Seed(recs, synced)
+			log.Printf("startup: directory seeded with %d aliases in %s", len(recs), time.Since(seedStart).Round(time.Millisecond))
 		}
 		go func() {
 			sync := func() {
@@ -139,7 +143,9 @@ func main() {
 	// Resolved before any handler is built so a misconfigured development
 	// bypass fails fast rather than after auth setup succeeds.
 	mcpOpts := mcpOptions()
+	authStart := time.Now()
 	h := api.NewHandler(s)
+	log.Printf("startup: auth ready in %s", time.Since(authStart).Round(time.Millisecond))
 
 	h.Register(app)
 	h.RegisterPersonal(app)
@@ -147,7 +153,9 @@ func main() {
 		if os.Getenv("INSIGHTS_ADMIN_GROUP") == "" && os.Getenv("INSIGHTS_MCP_AUTH_DISABLED") != "true" {
 			log.Print("mcp: INSIGHTS_ADMIN_GROUP is unset; MCP requires the admin group, so every request will be refused")
 		}
-		verify, err := h.MCPVerifierFromEnv(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), api.OIDCDiscoveryTimeout)
+		verify, err := h.MCPVerifierFromEnv(ctx)
+		cancel()
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -183,7 +191,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("listening on %s (UI base path %q)", addr, basePath+"/")
+		log.Printf("listening on %s (UI base path %q), started in %s", addr, basePath+"/", time.Since(startup).Round(time.Millisecond))
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("listen: %v", err)
 		}

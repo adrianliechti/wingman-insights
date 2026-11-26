@@ -319,11 +319,28 @@ func (s *Store) migrate() error {
 		"ALTER TABLE directory ADD COLUMN IF NOT EXISTS first_seen TIMESTAMP",
 		"ALTER TABLE directory ADD COLUMN IF NOT EXISTS last_seen TIMESTAMP",
 		"ALTER TABLE directory ADD COLUMN IF NOT EXISTS active BOOLEAN DEFAULT TRUE",
+		`CREATE TABLE IF NOT EXISTS schema_migrations (
+			name       VARCHAR PRIMARY KEY,
+			applied_at TIMESTAMP NOT NULL
+		)`,
 	)
-	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return fmt.Errorf("exec %q: %w", stmt[:40], err)
+	step := func(name string, fn func() error) error {
+		start := time.Now()
+		if err := fn(); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
 		}
+		log.Printf("startup: migrate %s took %s", name, time.Since(start).Round(time.Millisecond))
+		return nil
+	}
+	if err := step("schema", func() error {
+		for _, stmt := range stmts {
+			if _, err := s.db.Exec(stmt); err != nil {
+				return fmt.Errorf("exec %q: %w", stmt[:40], err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	// genai_spans.service_name was repurposed to the calling application's identity
 	// (service.peer.name) and renamed to app_id — the gateway's resource
@@ -333,35 +350,23 @@ func (s *Store) migrate() error {
 		if _, err := s.db.Exec("ALTER TABLE genai_spans RENAME COLUMN service_name TO app_id"); err != nil {
 			return fmt.Errorf("rename genai_spans.service_name to app_id: %w", err)
 		}
-		// Only rows that predate this rename can have the mismatch this fixes, so
-		// it only ever needs to run in the same startup where the rename above
-		// fires; later starts see service_name already gone and skip straight
-		// past, avoiding a whole-table JSON-extract scan on every restart forever.
-		if err := s.backfillSpansAppID(context.Background()); err != nil {
-			return fmt.Errorf("backfill genai_spans.app_id: %w", err)
-		}
 	}
+	ctx := context.Background()
 	// Make app_id obey the single rule (service.peer.name ?? service.name) on rows
 	// written before it, reading the peer from the stored attributes JSON.
-	if err := s.backfillAppID(context.Background()); err != nil {
-		return fmt.Errorf("backfill app_id: %w", err)
+	if err := step("backfill app_id", func() error { return s.backfillAppID(ctx) }); err != nil {
+		return err
 	}
 	// Price rows inserted before the cost columns existed (NULL on every existing
 	// row). No-op once every row is priced, so it stays cheap on later starts.
-	if err := s.backfillSpanCost(context.Background()); err != nil {
-		return fmt.Errorf("backfill span cost: %w", err)
+	if err := step("backfill span cost", func() error { return s.backfillSpanCost(ctx) }); err != nil {
+		return err
 	}
-	// Reconcile existing spans after pricing backfills have finished.
-	if _, err := s.db.ExecContext(context.Background(), clearChatUsageSQL); err != nil {
-		return fmt.Errorf("backfill chat usage: %w", err)
-	}
-	// Browser model metrics describe the client loop, not another provider call.
-	if _, err := s.db.Exec(`UPDATE genai_metrics
-		SET metric_name = replace(metric_name, 'gen_ai.', 'wingman.chat.')
-		WHERE starts_with(metric_name, 'gen_ai.')
-		AND (json_extract_string(attributes, '$."wingman.telemetry.source"') = 'chat'
-		 OR (json_extract_string(attributes, '$."gen_ai.system"') IS NOT NULL AND COALESCE(provider_name, '') = ''))`); err != nil {
-		return fmt.Errorf("backfill chat metric names: %w", err)
+	// Runs after the pricing backfill so chat usage it priced is suppressed again.
+	for _, m := range oneTimeMigrations {
+		if err := step(m.name, func() error { return s.runOnce(ctx, m.name, m.sql) }); err != nil {
+			return err
+		}
 	}
 	// trace_id is a high-selectivity point/IN lookup: QueryTrace filters
 	// trace_id = ? and QueryTraceList does trace_id IN (...). An ART index turns
@@ -370,29 +375,70 @@ func (s *Store) migrate() error {
 	// wouldn't benefit.) Created last, after every ALTER/RENAME above: DuckDB
 	// refuses to alter a table's columns while an index depends on it, so a
 	// pre-existing index would block the service_name → app_id rename on old DBs.
-	if _, err := s.db.Exec("CREATE INDEX IF NOT EXISTS idx_genai_spans_trace_id ON genai_spans(trace_id)"); err != nil {
-		return fmt.Errorf("create genai_spans trace_id index: %w", err)
+	if err := step("trace_id index", func() error {
+		_, err := s.db.Exec("CREATE INDEX IF NOT EXISTS idx_genai_spans_trace_id ON genai_spans(trace_id)")
+		return err
+	}); err != nil {
+		return err
 	}
 	return nil
 }
 
+// oneTimeMigrations rewrite rows stored before ingest applied the same rule at
+// insert time, so each needs to run only once per database. Each is a full
+// JSON scan of its table, which is why they must not repeat on every start.
+var oneTimeMigrations = []struct{ name, sql string }{
+	{"spans app_id from peer", spansAppIDSQL},
+	{"suppress chat span usage", clearChatUsageSQL},
+	// Browser model metrics describe the client loop, not another provider call.
+	{"rename chat metrics", chatMetricNamesSQL},
+}
+
+// runOnce applies stmt and records name in schema_migrations in one
+// transaction, so an interrupted run is retried on the next start.
+func (s *Store) runOnce(ctx context.Context, name, stmt string) error {
+	var done bool
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = ?)`, name).Scan(&done); err != nil {
+		return err
+	}
+	if done {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, stmt); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)`, name, time.Now().UTC()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+const chatMetricNamesSQL = `UPDATE genai_metrics
+	SET metric_name = replace(metric_name, 'gen_ai.', 'wingman.chat.')
+	WHERE starts_with(metric_name, 'gen_ai.')
+	AND (json_extract_string(attributes, '$."wingman.telemetry.source"') = 'chat'
+	 OR (json_extract_string(attributes, '$."gen_ai.system"') IS NOT NULL AND COALESCE(provider_name, '') = ''))`
+
 // backfillSpansAppID lifts genai_spans.app_id from the resource service.name
 // (its pre-rename value) to the recorded peer where present, so pre-rename OIDC
 // spans stop being bucketed under the gateway name and match the metric rows.
-// Only rows written before the service_name -> app_id rename can carry this
-// mismatch, so the caller only runs this in the same startup where that rename
-// fires — see migrate(). Unlike backfillAppID's null-guarded UPDATEs, app_id is
-// never null here (it inherited service_name), so this can't be skipped via
-// zonemap stats; restricting it to the rename's one-time window is what keeps it
-// off every later startup instead.
 func (s *Store) backfillSpansAppID(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE genai_spans
-		SET app_id = json_extract_string(attributes, '$."service.peer.name"')
-		WHERE NULLIF(json_extract_string(attributes, '$."service.peer.name"'), '') IS NOT NULL
-		  AND app_id IS DISTINCT FROM json_extract_string(attributes, '$."service.peer.name"')`)
+	_, err := s.db.ExecContext(ctx, spansAppIDSQL)
 	return err
 }
+
+const spansAppIDSQL = `
+	UPDATE genai_spans
+	SET app_id = json_extract_string(attributes, '$."service.peer.name"')
+	WHERE NULLIF(json_extract_string(attributes, '$."service.peer.name"'), '') IS NOT NULL
+	  AND app_id IS DISTINCT FROM json_extract_string(attributes, '$."service.peer.name"')`
 
 // backfillAppID makes the app_id column obey the single rule
 // app_id = service.peer.name ?? service.name on rows written before the rule (or

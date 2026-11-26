@@ -119,7 +119,11 @@ func TestHistoricalChatUsageSuppressedOnOpen(t *testing.T) {
 	if err := s.InsertGenAIMetrics(ctx, []GenAIMetricRow{{ReceivedAt: ts, Time: ts, MetricName: "gen_ai.client.token.usage", TokenType: "input", Count: 1, Sum: 1000, Attributes: map[string]string{"gen_ai.system": "openai"}}}); err != nil {
 		t.Fatal(err)
 	}
-	// Run the startup migrations twice to verify the policy is idempotent.
+	// The rows above predate the one-time migrations; forget they already ran on
+	// the fresh database, then run startup twice to verify it is idempotent.
+	if _, err := s.db.Exec(`DELETE FROM schema_migrations`); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		if err := s.migrate(); err != nil {
 			t.Fatal(err)

@@ -145,3 +145,47 @@ func TestDropDeadMetricColumns(t *testing.T) {
 		t.Errorf("http_metrics.route = %q, want %q (data lost in column drop)", route, "/v1/chat")
 	}
 }
+
+// TestOneTimeMigrationsRunOnce verifies the full-table data migrations are
+// recorded on first open and skipped on later opens.
+func TestOneTimeMigrationsRunOnce(t *testing.T) {
+	t.Setenv("INSIGHTS_DB_PATH", filepath.Join(t.TempDir(), "insights.db"))
+	t.Setenv("INSIGHTS_DB_MEMORY_LIMIT", "512MB")
+	ctx := context.Background()
+
+	s, err := New()
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != len(oneTimeMigrations) {
+		t.Fatalf("recorded %d migrations, want %d", n, len(oneTimeMigrations))
+	}
+	// A row the chat-metrics migration would rename; once recorded it must stay.
+	now := time.Now().UTC()
+	if err := s.InsertGenAIMetrics(ctx, []GenAIMetricRow{{
+		ReceivedAt: now, Time: now, MetricName: "gen_ai.client.token.usage",
+		Count: 1, Sum: 1, Attributes: map[string]string{"wingman.telemetry.source": "chat"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = New()
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer s.Close()
+	var name string
+	if err := s.db.QueryRow(`SELECT metric_name FROM genai_metrics`).Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	if name != "gen_ai.client.token.usage" {
+		t.Errorf("metric_name = %q: an applied one-time migration ran again", name)
+	}
+}

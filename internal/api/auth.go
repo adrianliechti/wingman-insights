@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	oidc "github.com/coreos/go-oidc/v3/oidc"
 )
@@ -37,6 +38,10 @@ func adminGroup() string {
 	return os.Getenv("INSIGHTS_ADMIN_GROUP")
 }
 
+// OIDCDiscoveryTimeout bounds the startup fetch of an issuer's discovery
+// document; key fetches after startup don't use this context.
+const OIDCDiscoveryTimeout = 30 * time.Second
+
 func newAuthFromEnv(ctx context.Context) *oidc.IDTokenVerifier {
 	if os.Getenv("INSIGHTS_AUTH_DISABLED") == "true" {
 		return nil
@@ -49,6 +54,8 @@ func newAuthFromEnv(ctx context.Context) *oidc.IDTokenVerifier {
 		log.Fatal("oidc: COMPANION_API_ISSUER and COMPANION_API_AUDIENCE are required; set INSIGHTS_AUTH_DISABLED=true to disable auth")
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, OIDCDiscoveryTimeout)
+	defer cancel()
 	provider, err := oidc.NewProvider(ctx, issuer)
 
 	if err != nil {

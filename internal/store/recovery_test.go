@@ -1,10 +1,74 @@
 package store
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
+
+func TestStoreDiscardsAbortedConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		writeFirst bool
+	}{
+		{name: "usage query"},
+		{name: "metric write", writeFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openStore(t)
+			s.db.SetMaxOpenConns(1)
+			ctx := context.Background()
+			now := time.Now().UTC()
+			read := func() error {
+				_, err := s.QueryUsageTotals(ctx, now.Add(-time.Hour), now, Filter{})
+				return err
+			}
+			write := func() error {
+				return s.InsertGenAIMetrics(ctx, []GenAIMetricRow{
+					{ReceivedAt: now, Time: now, MetricName: "recovery-test"},
+				})
+			}
+
+			// Simulate a DuckDB transaction left open when the session
+			// returns to the pool. A single connection forces its reuse.
+			conn, err := s.db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err := conn.ExecContext(ctx, "BEGIN TRANSACTION"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.ExecContext(ctx, "SELECT CAST('invalid' AS INTEGER)"); err == nil {
+				t.Fatal("expected conversion failure")
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			first := read
+			if tc.writeFirst {
+				first = write
+			}
+			if err := first(); err == nil || !strings.Contains(err.Error(), "Current transaction is aborted") {
+				t.Fatalf("expected the original transaction error, got %v", err)
+			}
+			if err := read(); err != nil {
+				t.Fatalf("usage query after discarded connection: %v", err)
+			}
+			if err := write(); err != nil {
+				t.Fatalf("metric write after discarded connection: %v", err)
+			}
+			var count int
+			if err := s.db.QueryRow("SELECT count(*) FROM genai_metrics WHERE metric_name = 'recovery-test'").Scan(&count); err != nil || count != 1 {
+				t.Fatalf("expected only the successful write to persist, got %d rows, err=%v", count, err)
+			}
+		})
+	}
+}
 
 // Open, write, clean close, reopen: data must survive (Close checkpoints the
 // WAL into the main file) and the reopen must succeed.

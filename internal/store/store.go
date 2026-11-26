@@ -12,7 +12,7 @@ import (
 
 	"insights/pkg/directory"
 
-	_ "github.com/duckdb/duckdb-go/v2"
+	"github.com/duckdb/duckdb-go/v2"
 )
 
 type Store struct {
@@ -76,18 +76,18 @@ func New() (*Store, error) {
 // file and replay any WAL up front so corruption surfaces here rather than on
 // the first request.
 func open(dbPath string) (*Store, error) {
-	db, err := sql.Open("duckdb", dsn(dbPath))
+	connector, err := duckdb.NewConnector(dsn(dbPath), nil)
 	if err != nil {
 		return nil, fmt.Errorf("open duckdb: %w", err)
 	}
+	db := sql.OpenDB(duckDBConnector{connector})
 	// One DuckDB file backing a small self-hosted dashboard: cap pooled
 	// connections so a burst of concurrent panel requests can't each open their
 	// own DuckDB client context (buffers/vectors) unbounded; database/sql still
 	// queues and reuses beyond this, it just won't grow past it.
 	db.SetMaxOpenConns(8)
 	db.SetMaxIdleConns(8)
-	// sql.Open is lazy; this first statement actually opens the file and triggers
-	// WAL replay.
+	// Verify a connection can execute a statement before starting migrations.
 	if _, err := db.Exec("PRAGMA database_size"); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("probe duckdb: %w", err)

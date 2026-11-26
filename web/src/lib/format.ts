@@ -108,6 +108,7 @@ export function fmtModelName(model: string): string {
   // Drop vendor/org path prefix, keeping only the final model segment.
   cleaned = cleaned.slice(cleaned.lastIndexOf('/') + 1)
   cleaned = cleaned
+    .replace(/^(?:(?:[a-z]{2}|global)\.)?anthropic\.claude[-_\s]+/i, '') // Bedrock Claude IDs
     .replace(/[-_]?\d{4}-\d{2}-\d{2}$/, '') // trailing YYYY-MM-DD
     .replace(/[-_]?\d{8}$/, '') // trailing YYYYMMDD
     .replace(/[-_]?\d{6,}$/, '') // trailing numeric build id

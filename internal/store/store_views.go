@@ -443,23 +443,37 @@ func (s *Store) QueryCohortRetention(ctx context.Context, to time.Time, weeks in
 	bound := to.AddDate(0, 0, -7*weeks)
 	clause, fargs := f.spansClause()
 	args := append([]any{to}, fargs...)
-	args = append(args, to)
+	args = append(args, bound, to)
 	args = append(args, fargs...)
 	args = append(args, bound)
-	r := dirResolve("genai_spans", "user_id", "user_email")
+	fr := dirResolve("first_raw", "user_id", "user_email")
+	ar := dirResolve("activity_raw", "user_id", "user_email")
 	// Cohorts key on the resolved identity, so a user under several OTel ids has
-	// one first-seen week and is counted once per cohort/offset cell.
+	// one first-seen week and is counted once per cohort/offset cell. Spans are
+	// collapsed to distinct raw identities first so the directory joins run on a
+	// few thousand rows instead of every span.
 	rows, err := s.db.QueryContext(ctx, `
-		WITH first_seen AS (
-			SELECT `+r.ID+` as principal, MIN(genai_spans.time) AS first_ts
-			FROM genai_spans`+r.Join+`
-			WHERE user_id IS NOT NULL AND user_id != '' AND genai_spans.time <= ?`+clause+`
+		WITH first_raw AS (
+			SELECT user_id, user_email, MIN(time) AS first_ts
+			FROM genai_spans
+			WHERE user_id IS NOT NULL AND user_id != '' AND time <= ?`+clause+`
+			GROUP BY user_id, user_email
+		),
+		first_seen AS (
+			SELECT `+fr.ID+` as principal, MIN(first_raw.first_ts) AS first_ts
+			FROM first_raw`+fr.Join+`
 			GROUP BY principal
 		),
+		activity_raw AS (
+			SELECT DISTINCT user_id, user_email, date_trunc('week', time) AS wk
+			FROM genai_spans
+			-- Activity before the oldest reported cohort can't land in any cell.
+			WHERE user_id IS NOT NULL AND user_id != ''
+			  AND time >= date_trunc('week', CAST(? AS TIMESTAMP)) AND time <= ?`+clause+`
+		),
 		activity AS (
-			SELECT DISTINCT `+r.ID+` as principal, date_trunc('week', genai_spans.time) AS wk
-			FROM genai_spans`+r.Join+`
-			WHERE user_id IS NOT NULL AND user_id != '' AND genai_spans.time <= ?`+clause+`
+			SELECT DISTINCT `+ar.ID+` as principal, activity_raw.wk
+			FROM activity_raw`+ar.Join+`
 		)
 		SELECT
 			date_trunc('week', fs.first_ts) AS cohort,
@@ -683,21 +697,33 @@ func (s *Store) QueryNewVsReturningTimeseries(ctx context.Context, from, to time
 	args = append(args, interval, from, to) // activity bucket + range
 	args = append(args, fargs...)           // activity clause
 	args = append(args, interval)           // new/returning split
-	r := dirResolve("genai_spans", "user_id", "user_email")
+	fr := dirResolve("first_raw", "user_id", "user_email")
+	ar := dirResolve("activity_raw", "user_id", "user_email")
 	// New vs returning keys on the resolved identity: first-seen and per-bucket
-	// activity fold every OTel id of a user into one principal.
+	// activity fold every OTel id of a user into one principal. As in
+	// QueryCohortRetention, spans collapse to distinct raw identities before the
+	// directory joins.
 	return s.queryTimeseries(ctx, `
-		WITH first_seen AS (
-			SELECT `+r.ID+` as principal, MIN(genai_spans.time) AS first_ts
-			FROM genai_spans`+r.Join+`
+		WITH first_raw AS (
+			SELECT user_id, user_email, MIN(time) AS first_ts
+			FROM genai_spans
 			WHERE user_id IS NOT NULL AND user_id != ''`+clause+`
+			GROUP BY user_id, user_email
+		),
+		first_seen AS (
+			SELECT `+fr.ID+` as principal, MIN(first_raw.first_ts) AS first_ts
+			FROM first_raw`+fr.Join+`
 			GROUP BY principal
 		),
-		activity AS (
-			SELECT DISTINCT `+r.ID+` as principal, time_bucket(CAST(? AS INTERVAL), genai_spans.time) as bucket
-			FROM genai_spans`+r.Join+`
+		activity_raw AS (
+			SELECT DISTINCT user_id, user_email, time_bucket(CAST(? AS INTERVAL), time) as bucket
+			FROM genai_spans
 			WHERE user_id IS NOT NULL AND user_id != ''
-			  AND genai_spans.time >= ? AND genai_spans.time <= ?`+clause+`
+			  AND time >= ? AND time <= ?`+clause+`
+		),
+		activity AS (
+			SELECT DISTINCT `+ar.ID+` as principal, activity_raw.bucket
+			FROM activity_raw`+ar.Join+`
 		)
 		SELECT
 			a.bucket,

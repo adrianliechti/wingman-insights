@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strings"
 	"time"
 )
 
@@ -30,39 +31,69 @@ type ActivityRow struct {
 	WithConnector int64     `json:"with_connector"`
 }
 
+// activityAttrs are the span attributes the activity views read. They are
+// parsed once per row into the struct column a (a."key"); re-parsing the JSON
+// for every reference made these queries about 3x slower.
+var activityAttrs = []string{
+	"gen_ai.transfer.target.name", "gen_ai.transfer.mode", "tanstack.ai.tool.outcome", "wingman.agent.outcome",
+	"wingman.mcp.server.id", "wingman.mcp.server.name", "server.address", "wingman.transfer.target.id",
+	"wingman.transfer.target.kind", "gen_ai.agent.id", "wingman.agent.kind", "gen_ai.skill.name",
+	"wingman.skill.id", "wingman.skill.source", "wingman.skill.name", "wingman.plugin.id",
+	"wingman.activity.kind", "mcp.method.name", "gen_ai.tool.name", "mcp.tool.name",
+}
+
+var activityAttrsType = func() string {
+	fields := make([]string, len(activityAttrs))
+	for i, k := range activityAttrs {
+		fields[i] = `"` + k + `":"VARCHAR"`
+	}
+	return "{" + strings.Join(fields, ",") + "}"
+}()
+
 func activityCTE(from, to time.Time, f Filter) (string, []any) {
 	clause, fargs := f.spansClause()
 	args := append([]any{from, to}, fargs...)
 	r := dirResolve("named", "user_id", "user_email")
 	return `
-		WITH events AS (
-			SELECT *,
-				COALESCE(NULLIF(attributes ->> '$."gen_ai.transfer.target.name"', '') IS NOT NULL
-					OR attributes ->> '$."gen_ai.transfer.mode"' IN ('return_to_caller', 'pass_control'), false) AS is_transfer,
-				COALESCE(attributes ->> '$."tanstack.ai.tool.outcome"', attributes ->> '$."wingman.agent.outcome"', '') AS outcome,
-				COALESCE(attributes ->> '$."wingman.mcp.server.id"', attributes ->> '$."server.address"', '') AS server,
+		WITH spans AS (
+			-- The raw JSON is dropped here so the dedup window and later joins don't carry it.
+			SELECT * EXCLUDE (attributes), json_transform(attributes, '` + activityAttrsType + `') AS a
+			FROM genai_spans
+			WHERE time >= ? AND time <= ?
+				AND (NULLIF(tool_name, '') IS NOT NULL OR operation_name = 'invoke_agent')` + clause + `
+			QUALIFY COALESCE(trace_id, '') = '' OR COALESCE(span_id, '') = ''
+				OR ROW_NUMBER() OVER (PARTITION BY trace_id, span_id ORDER BY received_at DESC) = 1
+		), events AS (
+			SELECT * EXCLUDE (a),
+				a."gen_ai.tool.name" AS attr_tool_name,
+				a."mcp.tool.name" AS attr_mcp_tool_name,
+				a."wingman.mcp.server.name" AS attr_mcp_server_name,
+				COALESCE(NULLIF(a."gen_ai.transfer.target.name", '') IS NOT NULL
+					OR a."gen_ai.transfer.mode" IN ('return_to_caller', 'pass_control'), false) AS is_transfer,
+				COALESCE(a."tanstack.ai.tool.outcome", a."wingman.agent.outcome", '') AS outcome,
+				COALESCE(a."wingman.mcp.server.id", a."server.address", '') AS server,
 				CASE WHEN is_transfer
-					THEN COALESCE(attributes ->> '$."wingman.transfer.target.id"', '')
-					ELSE COALESCE(attributes ->> '$."gen_ai.agent.id"', '') END AS agent_id,
+					THEN COALESCE(a."wingman.transfer.target.id", '')
+					ELSE COALESCE(a."gen_ai.agent.id", '') END AS agent_id,
 				CASE WHEN is_transfer
-					THEN attributes ->> '$."gen_ai.transfer.target.name"'
+					THEN a."gen_ai.transfer.target.name"
 					ELSE COALESCE(agent_name, '') END AS activity_agent_name,
 				CASE WHEN is_transfer
-					THEN COALESCE(attributes ->> '$."wingman.transfer.target.kind"', '')
-					ELSE COALESCE(attributes ->> '$."wingman.agent.kind"', '') END AS agent_kind,
-				COALESCE(NULLIF(attributes ->> '$."gen_ai.skill.name"', ''), attributes ->> '$."wingman.skill.id"', '') AS skill_id,
-				COALESCE(attributes ->> '$."wingman.skill.source"', 'unknown') AS skill_source,
-				COALESCE(NULLIF(attributes ->> '$."gen_ai.skill.name"', ''), attributes ->> '$."wingman.skill.name"', attributes ->> '$."wingman.skill.id"', '') AS skill_name,
-				COALESCE(attributes ->> '$."wingman.plugin.id"', '') AS plugin_id,
+					THEN COALESCE(a."wingman.transfer.target.kind", '')
+					ELSE COALESCE(a."wingman.agent.kind", '') END AS agent_kind,
+				COALESCE(NULLIF(a."gen_ai.skill.name", ''), a."wingman.skill.id", '') AS skill_id,
+				COALESCE(a."wingman.skill.source", 'unknown') AS skill_source,
+				COALESCE(NULLIF(a."gen_ai.skill.name", ''), a."wingman.skill.name", a."wingman.skill.id", '') AS skill_name,
+				COALESCE(a."wingman.plugin.id", '') AS plugin_id,
 				CASE
 					WHEN is_transfer
-						OR attributes ->> '$."wingman.activity.kind"' = 'agent'
+						OR a."wingman.activity.kind" = 'agent'
 						OR operation_name = 'invoke_agent' OR tool_name = 'agent'
 						OR regexp_matches(COALESCE(tool_name, ''), '^mcp__.+___agent_[0-9a-f]{8}$') THEN 'agent'
 					WHEN tool_name = 'load_skill' THEN 'skill'
 					WHEN starts_with(COALESCE(tool_name, ''), 'mcp__')
-						OR attributes ->> '$."mcp.method.name"' = 'tools/call'
-						OR NULLIF(attributes ->> '$."wingman.mcp.server.id"', '') IS NOT NULL THEN 'connector'
+						OR a."mcp.method.name" = 'tools/call'
+						OR NULLIF(a."wingman.mcp.server.id", '') IS NOT NULL THEN 'connector'
 					WHEN tool_name IN (
 						'execute_script', 'ask_questions', 'create_image', 'read_skill_resource',
 						'list_skills', 'create_skill', 'update_skill', 'write_skill_resource', 'delete_skill_resource', 'delete_skill',
@@ -71,22 +102,18 @@ func activityCTE(from, to time.Time, f Filter) (string, []any) {
 					) THEN 'builtin'
 					ELSE 'tool'
 				END AS activity_type
-			FROM genai_spans
-			WHERE time >= ? AND time <= ?
-				AND (NULLIF(tool_name, '') IS NOT NULL OR operation_name = 'invoke_agent')` + clause + `
-			QUALIFY COALESCE(trace_id, '') = '' OR COALESCE(span_id, '') = ''
-				OR ROW_NUMBER() OVER (PARTITION BY trace_id, span_id ORDER BY received_at DESC) = 1
+			FROM spans
 		), named AS (
 			SELECT *,
 				CASE activity_type
 					WHEN 'agent' THEN COALESCE(NULLIF(activity_agent_name, ''), NULLIF(agent_id, ''), NULLIF(tool_name, ''), 'Unidentified agent')
 					WHEN 'skill' THEN COALESCE(NULLIF(skill_name, ''), 'Unidentified skill')
-					ELSE COALESCE(NULLIF(attributes ->> '$."gen_ai.tool.name"', ''), NULLIF(attributes ->> '$."mcp.tool.name"', ''), tool_name)
+					ELSE COALESCE(NULLIF(attr_tool_name, ''), NULLIF(attr_mcp_tool_name, ''), tool_name)
 				END AS activity_name,
 				CASE activity_type
 					WHEN 'agent' THEN COALESCE(NULLIF(agent_id, ''), NULLIF(activity_agent_name, ''), NULLIF(tool_name, ''), 'Unidentified agent')
 					WHEN 'skill' THEN COALESCE(NULLIF(skill_id, ''), NULLIF(plugin_id, '') || ':' || NULLIF(skill_name, ''), NULLIF(skill_name, ''), 'Unidentified skill')
-					ELSE COALESCE(NULLIF(attributes ->> '$."gen_ai.tool.name"', ''), NULLIF(attributes ->> '$."mcp.tool.name"', ''), tool_name)
+					ELSE COALESCE(NULLIF(attr_tool_name, ''), NULLIF(attr_mcp_tool_name, ''), tool_name)
 				END AS entity_id,
 				COALESCE(status = 'error', false) OR COALESCE(error_type, '') != '' OR outcome IN ('error', 'failed') AS failed
 			FROM events
@@ -143,7 +170,7 @@ const mcpToolWrapperPattern = `^mcp__[A-Za-z0-9_-]{1,16}__[A-Za-z0-9_-]{1,28}_[a
 const activityToolGroups = `, tool_facts AS (
 	SELECT * REPLACE (
 		CASE WHEN activity_type = 'connector' AND regexp_matches(entity_id, '` + mcpToolWrapperPattern + `')
-			THEN COALESCE(NULLIF(attributes ->> '$."mcp.tool.name"', ''), entity_id)
+			THEN COALESCE(NULLIF(attr_mcp_tool_name, ''), entity_id)
 			ELSE entity_id END AS entity_id,
 		CASE WHEN activity_type = 'connector' THEN '' ELSE agent_kind END AS agent_kind
 	) FROM facts
@@ -188,7 +215,7 @@ func (s *Store) queryActivity(ctx context.Context, from, to time.Time, f Filter,
 			plugin_id AS entity_id, '' AS server, '' AS agent_kind) FROM facts WHERE plugin_id != '')`
 	case "mcp_server":
 		cte += `, grouped AS (SELECT * REPLACE ('mcp_server' AS activity_type,
-			COALESCE(NULLIF(attributes ->> '$."wingman.mcp.server.name"', ''), NULLIF(server, ''), 'Unidentified MCP server') AS activity_name,
+			COALESCE(NULLIF(attr_mcp_server_name, ''), NULLIF(server, ''), 'Unidentified MCP server') AS activity_name,
 			server AS entity_id, '' AS agent_kind) FROM facts WHERE activity_type = 'connector')`
 	case "custom":
 		cte += `, grouped AS (SELECT * REPLACE (
@@ -357,7 +384,7 @@ func (s *Store) QueryActivityTimeseries(ctx context.Context, from, to time.Time,
 func (s *Store) QueryActivityBreakdownTimeseries(ctx context.Context, from, to time.Time, interval, by string, f Filter) ([]TimeseriesPoint, error) {
 	cte, args := activityCTE(from, to, f)
 	selection := `SELECT time, server AS entity_id, plugin_id,
-		COALESCE(NULLIF(attributes ->> '$."wingman.mcp.server.name"', ''), NULLIF(server, ''), 'Unidentified MCP server') AS display_name
+		COALESCE(NULLIF(attr_mcp_server_name, ''), NULLIF(server, ''), 'Unidentified MCP server') AS display_name
 		FROM facts WHERE activity_type = 'connector'`
 	if by == "plugin" {
 		selection = `SELECT time, plugin_id AS entity_id, '' AS plugin_id, plugin_id AS display_name

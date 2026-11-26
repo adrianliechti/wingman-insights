@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -75,6 +76,92 @@ func TestStartupProfile(t *testing.T) {
 	timed("query: filter options (7d)", func() error { _, err := s.QueryFilterOptions(ctx, from, to); return err })
 	timed("query: top consumers (7d)", func() error { _, err := s.QueryTopConsumers(ctx, from, to, 10, f); return err })
 	timed("query: cost breakdown (7d, warm)", func() error { _, err := s.QueryCostBreakdown(ctx, from, to, f); return err })
+
+	from30 := to.Add(-30 * 24 * time.Hour)
+	timed("query: new vs returning (30d, 1 day)", func() error {
+		pts, err := s.QueryNewVsReturningTimeseries(ctx, from30, to, "1 day", f)
+		var sum float64
+		for _, p := range pts {
+			sum += p.Value
+		}
+		t.Logf("  new vs returning: %d points, sum %.0f", len(pts), sum)
+		return err
+	})
+	timed("query: cohort retention (14w)", func() error {
+		cells, err := s.QueryCohortRetention(ctx, to, 14, f)
+		var sum int64
+		for _, c := range cells {
+			sum += c.Active * (c.WeekOffset + 1)
+		}
+		t.Logf("  cohort retention: %d cells, checksum %d", len(cells), sum)
+		return err
+	})
+
+	var tools int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM genai_spans WHERE tool_name IS NOT NULL`).Scan(&tools); err != nil {
+		t.Fatal(err)
+	}
+	if tools == 0 {
+		timed("generate activity spans", func() error { return generateActivitySpans(ctx, s) })
+	}
+	for _, days := range []int{7, 30} {
+		from := to.Add(-time.Duration(days) * 24 * time.Hour)
+		suffix := fmt.Sprintf(" (%dd)", days)
+		timed("activity: what was used"+suffix, func() error {
+			rows, err := s.QueryActivity(ctx, from, to, f)
+			var sum int64
+			for _, r := range rows {
+				sum += r.Count*3 + r.Users*5 + r.Conversations*7 + r.ErrorCount
+			}
+			t.Logf("  activity: %d rows, checksum %d", len(rows), sum)
+			return err
+		})
+		timed("activity: summary"+suffix, func() error { _, err := s.QueryActivitySummary(ctx, from, to, f); return err })
+		timed("activity: plugins"+suffix, func() error { _, err := s.QueryPluginActivity(ctx, from, to, f); return err })
+		timed("activity: mcp servers"+suffix, func() error { _, err := s.QueryMCPServerActivity(ctx, from, to, f); return err })
+	}
+}
+
+// generateActivitySpans adds agent, skill, MCP connector and builtin tool spans
+// (PROFILE_TOOL_SPANS, default 1M) spread over the same 90 days.
+func generateActivitySpans(ctx context.Context, s *Store) error {
+	n := envInt("PROFILE_TOOL_SPANS", 1_000_000)
+	users := envInt("PROFILE_USERS", 20_000)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO genai_spans (received_at, time, duration, trace_id, span_id, name, kind, status, app_id,
+			operation_name, tool_name, agent_name, user_id, user_email, session_id, attributes,
+			input_tokens, output_tokens, cost, cache_savings, input_cost, output_cost, cache_read_cost, cache_creation_cost, priced)
+		SELECT ts, ts, random() * 3, 'tool-trace-' || (i // 4), 'tool-span-' || i, 'execute_tool ' || tool, 'internal',
+			CASE WHEN i % 25 = 0 THEN 'error' ELSE 'ok' END, 'chat-api',
+			CASE WHEN kind = 'agent' THEN 'invoke_agent' ELSE 'execute_tool' END,
+			CASE WHEN kind = 'agent' THEN NULL ELSE tool END,
+			CASE WHEN kind = 'agent' THEN 'Agent ' || (i % 15) END,
+			'user-' || (i % $2), 'user' || (i % $2) || '@corp.test', 'sess-' || (i // 20),
+			CASE kind
+				WHEN 'agent' THEN json_object('wingman.telemetry.source', 'chat', 'gen_ai.agent.id', 'agent-' || (i % 15),
+					'wingman.agent.kind', CASE WHEN i % 2 = 0 THEN 'configured' ELSE 'delegated' END, 'padding', repeat('x', 200))
+				WHEN 'skill' THEN json_object('wingman.telemetry.source', 'chat', 'wingman.skill.id', 'skill-' || (i % 30),
+					'wingman.skill.name', 'Skill ' || (i % 30), 'wingman.skill.source', 'personal',
+					'wingman.plugin.id', CASE WHEN i % 3 = 0 THEN 'plugin-' || (i % 5) ELSE '' END, 'padding', repeat('x', 200))
+				WHEN 'connector' THEN json_object('wingman.telemetry.source', 'chat', 'wingman.mcp.server.id', 'server-' || (i % 8),
+					'wingman.mcp.server.name', 'Server ' || (i % 8), 'mcp.method.name', 'tools/call', 'mcp.tool.name', 'tool_' || (i % 40),
+					'wingman.plugin.id', CASE WHEN i % 4 = 0 THEN 'plugin-' || (i % 5) ELSE '' END, 'padding', repeat('x', 200))
+				ELSE json_object('wingman.telemetry.source', 'chat', 'gen_ai.tool.name', tool, 'padding', repeat('x', 200))
+			END,
+			0, 0, 0, 0, 0, 0, 0, 0, true
+		FROM (
+			SELECT i, TIMESTAMP '2026-11-26' - to_seconds(CAST(($1 - i) * (90 * 24 * 3600) // $1 AS BIGINT)) AS ts,
+				['agent', 'skill', 'connector', 'connector', 'builtin'][i % 5 + 1] AS kind,
+				CASE i % 5
+					WHEN 1 THEN 'load_skill'
+					WHEN 2 THEN 'mcp__server-' || (i % 8) || '__tool_' || (i % 40)
+					WHEN 3 THEN 'mcp__server-' || (i % 8) || '__tool_' || (i % 40)
+					WHEN 4 THEN ['execute_script', 'artifacts_read', 'repository_grep'][i % 3 + 1]
+					ELSE 'agent'
+				END AS tool
+			FROM range($1) t(i)
+		)`, n, users)
+	return err
 }
 
 func envInt(name string, def int) int {

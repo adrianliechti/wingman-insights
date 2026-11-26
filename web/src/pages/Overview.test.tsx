@@ -4,7 +4,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Overview } from './Overview'
 
 const { useApi } = vi.hoisted(() => ({ useApi: vi.fn() }))
-vi.mock('../dash', () => ({ useApi, useDash: () => ({ spanMs: 30 * 86400e3 }) }))
+vi.mock('../dash', () => ({
+  useApi,
+  useDash: () => ({ spanMs: 30 * 86400e3 }),
+  useInView: () => ({ ref: () => {}, inView: true }),
+}))
 vi.mock('../components/TokenChart', () => ({ TokenChart: () => null }))
 vi.mock('../components/DataTable', () => ({ DataTable: () => null }))
 vi.mock('../components/charts', () => ({

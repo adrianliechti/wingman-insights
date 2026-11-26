@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { useApi, useDash } from '../dash'
+import { useApi, useDash, useInView } from '../dash'
 import type {
   ActiveUsersRow,
   CostRow,
@@ -14,8 +14,8 @@ import { TokenChart } from '../components/TokenChart'
 import { ChartLegend, Doughnut, PALETTE, TimeseriesPanel, CHART } from '../components/charts'
 import { fmtCost, fmtDuration, fmtTokens } from '../lib/format'
 
-function ModelDistributionChart() {
-  const { data, loading } = useApi<ModelDistributionRow[]>('/api/genai/model-distribution')
+function ModelDistributionChart({ enabled }: { enabled: boolean }) {
+  const { data, loading } = useApi<ModelDistributionRow[]>('/api/genai/model-distribution', undefined, { enabled })
   if (loading) return <PanelLoading />
   if (!data || data.length === 0) return <PanelMessage>No data</PanelMessage>
   return (
@@ -72,13 +72,17 @@ const PERCENTILE_SPECS = {
 
 export function Overview() {
   const { spanMs } = useDash()
+  const spendView = useInView()
+  const modelsView = useInView()
+  const latencyView = useInView()
+  const errorView = useInView()
   const summary = useApi<TokenSummaryRow[]>('/api/genai/token-summary')
   const costs = useApi<CostRow[]>('/api/genai/costs', { group_by: 'model' })
   const active = useApi<ActiveUsersRow>('/api/genai/active-users')
-  const operations = useApi<OperationRow[]>('/api/genai/operations')
-  const costTrend = useApi<TimeseriesPoint[]>('/api/finops/cost-timeseries', { by: 'model' })
-  const percentiles = useApi<TimeseriesPoint[]>('/api/ops/latency-percentiles')
-  const errorRate = useApi<TimeseriesPoint[]>('/api/ops/error-rate')
+  const operations = useApi<OperationRow[]>('/api/genai/operations', undefined, { enabled: modelsView.inView })
+  const costTrend = useApi<TimeseriesPoint[]>('/api/finops/cost-timeseries', { by: 'model' }, { enabled: spendView.inView })
+  const percentiles = useApi<TimeseriesPoint[]>('/api/ops/latency-percentiles', undefined, { enabled: latencyView.inView })
+  const errorRate = useApi<TimeseriesPoint[]>('/api/ops/error-rate', undefined, { enabled: errorView.inView })
 
   // Sum the per-model rows into a single spend series, keeping buckets ordered
   // so the partial-interval detection in groupSeries can infer the interval.
@@ -152,6 +156,7 @@ export function Overview() {
       <TokenChart className="lg:col-span-2" />
 
       <Panel
+        ref={spendView.ref}
         title="Spend over Time"
         sub="Estimated cost per interval, priced from spans — unpriced models are not counted"
         className="lg:col-span-2"
@@ -165,9 +170,9 @@ export function Overview() {
         />
       </Panel>
 
-      <Panel title="Models" sub="Requests per model and operation breakdown" className="lg:col-span-2">
+      <Panel ref={modelsView.ref} title="Models" sub="Requests per model and operation breakdown" className="lg:col-span-2">
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-[18rem_1fr]">
-          <ModelDistributionChart />
+          <ModelDistributionChart enabled={modelsView.inView} />
           {operations.firstLoad ? (
             <PanelLoading />
           ) : (operations.data ?? []).length === 0 ? (
@@ -178,7 +183,7 @@ export function Overview() {
         </div>
       </Panel>
 
-      <Panel title="Latency" sub="Per-request durations from spans — p99 is the slow tail users notice">
+      <Panel ref={latencyView.ref} title="Latency" sub="Per-request durations from spans — p99 is the slow tail users notice">
         <TimeseriesPanel
           points={percentiles.data}
           spanMs={spanMs}
@@ -188,7 +193,7 @@ export function Overview() {
         />
       </Panel>
 
-      <Panel title="Error Rate" sub="Share of failed GenAI operations">
+      <Panel ref={errorView.ref} title="Error Rate" sub="Share of failed GenAI operations">
         <TimeseriesPanel
           points={errorRate.data}
           spanMs={spanMs}

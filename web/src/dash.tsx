@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import { apiGet } from './api'
@@ -171,13 +171,43 @@ export function usePrevRange(): { from: string; to: string } {
   return { from: new Date(f - span).toISOString(), to: from }
 }
 
+// useInView reports whether the element behind the returned callback ref is
+// on (or within `rootMargin` of) the screen. Pair it with useApi's `enabled`
+// option so below-the-fold panels only fetch once they are scrolled to.
+export function useInView<E extends Element = HTMLElement>(rootMargin = '200px') {
+  const [el, setEl] = useState<E | null>(null)
+  const [inView, setInView] = useState(false)
+  useEffect(() => {
+    if (!el) return
+    if (typeof IntersectionObserver === 'undefined') {
+      setInView(true)
+      return
+    }
+    const obs = new IntersectionObserver(([entry]) => setInView(entry.isIntersecting), { rootMargin })
+    obs.observe(el)
+    return () => obs.disconnect()
+  }, [el, rootMargin])
+  return { ref: setEl, inView }
+}
+
+export interface ApiOptions {
+  // enabled false defers the fetch (e.g. while the panel is off screen). The
+  // last result stays in place; a pending range/filter change is fetched as
+  // soon as enabled turns true again.
+  enabled?: boolean
+}
+
 // useApi fetches an endpoint with the global time range and filters applied;
 // `extra` adds or overrides query params per call.
-export function useApi<T>(path: string | null, extra?: Params) {
+export function useApi<T>(path: string | null, extra?: Params, opts?: ApiOptions) {
   const { from, to, interval, search, refreshKey } = useDash()
+  const enabled = opts?.enabled ?? true
   const [data, setData] = useState<T | null>(null)
-  const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  // loadedKey is the request key of the last completed response; anything else
+  // means the data on screen (if any) does not match the current view.
+  const [loadedKey, setLoadedKey] = useState<string | null>(null)
+  const inflight = useRef<{ key: string; ctrl: AbortController } | null>(null)
 
   const params: Params = {
     from,
@@ -193,18 +223,29 @@ export function useApi<T>(path: string | null, extra?: Params) {
   }
   const key = path + JSON.stringify(params) + refreshKey
 
+  const loading = !!path && loadedKey !== key
+
+  // Abort the in-flight request when the key changes (filter/range change) or
+  // the component unmounts, so superseded fetches don't run to completion or
+  // land their results out of order. Scrolling a panel off screen does not
+  // abort: the request it already started is still the current one.
+  useEffect(
+    () => () => {
+      inflight.current?.ctrl.abort()
+      inflight.current = null
+    },
+    [key],
+  )
+
   useEffect(() => {
     if (!path) {
       setData(null)
-      setLoading(false)
       setError(null)
       return
     }
-    // Abort the in-flight request when the key changes (filter/range change) or
-    // the component unmounts, so superseded fetches don't run to completion or
-    // land their results out of order.
+    if (!enabled || loadedKey === key || inflight.current?.key === key) return
     const ctrl = new AbortController()
-    setLoading(true)
+    inflight.current = { key, ctrl }
     apiGet<T>(path, params, ctrl.signal)
       .then((d) => {
         if (!ctrl.signal.aborted) {
@@ -216,11 +257,13 @@ export function useApi<T>(path: string | null, extra?: Params) {
         if (!ctrl.signal.aborted) setError(String(e))
       })
       .finally(() => {
-        if (!ctrl.signal.aborted) setLoading(false)
+        if (!ctrl.signal.aborted) {
+          inflight.current = null
+          setLoadedKey(key)
+        }
       })
-    return () => ctrl.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key])
+  }, [key, enabled, loadedKey])
 
   return {
     data,

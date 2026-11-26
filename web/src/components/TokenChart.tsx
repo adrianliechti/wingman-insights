@@ -1,4 +1,4 @@
-import { useApi, useDash } from '../dash'
+import { useApi, useDash, useInView } from '../dash'
 import type { AnomalyPoint, TimeseriesPoint } from '../types'
 import { ChartLegend, Line, PartialNote, chartOptions, groupSeries, CHART } from './charts'
 import { Panel, PanelLoading } from './Panel'
@@ -15,8 +15,9 @@ const TOKEN_SPECS = {
 // where consumption spikes above the rolling baseline (z-score ≥ 3).
 export function TokenChart({ className }: { className?: string }) {
   const { spanMs, from, to } = useDash()
-  const tokens = useApi<TimeseriesPoint[]>('/api/genai/token-timeseries')
-  const anomalies = useApi<AnomalyPoint[]>('/api/genai/anomaly-timeseries')
+  const view = useInView()
+  const tokens = useApi<TimeseriesPoint[]>('/api/genai/token-timeseries', undefined, { enabled: view.inView })
+  const anomalies = useApi<AnomalyPoint[]>('/api/genai/anomaly-timeseries', undefined, { enabled: view.inView })
 
   const loading = tokens.loading || anomalies.loading
   const points = tokens.data ?? []
@@ -58,6 +59,7 @@ export function TokenChart({ className }: { className?: string }) {
 
   return (
     <Panel
+      ref={view.ref}
       title="Token Usage"
       sub="Tokens per interval; markers flag consumption spikes above the rolling baseline"
       className={className}

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import type { ReactNode, Ref } from 'react'
 import { Loader2 } from 'lucide-react'
 
 export function Panel({
@@ -7,15 +7,17 @@ export function Panel({
   action,
   children,
   className = '',
+  ref,
 }: {
   title: string
   sub?: string
   action?: ReactNode
   children: ReactNode
   className?: string
+  ref?: Ref<HTMLElement>
 }) {
   return (
-    <section className={`rounded-lg border border-gray-200 p-5 dark:border-gray-800 ${className}`}>
+    <section ref={ref} className={`rounded-lg border border-gray-200 p-5 dark:border-gray-800 ${className}`}>
       <div className="mb-4 flex items-start justify-between gap-3">
         <div>
           <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">{title}</h2>

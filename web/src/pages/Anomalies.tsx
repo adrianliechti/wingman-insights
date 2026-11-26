@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { AlertTriangle } from 'lucide-react'
-import { useApi, useDash, useFilterNav } from '../dash'
+import { useApi, useDash, useFilterNav, useInView } from '../dash'
 import type { AnomalyFeedRow, BurstRow, ScorePoint, TopConsumerRow } from '../types'
 import type { TimeseriesPoint } from '../types'
 import { KindBadge, UserCell } from '../components/UserCell'
@@ -140,10 +140,13 @@ export function Anomalies() {
   const { from, to, spanMs } = useDash()
   const [heatDim, setHeatDim] = useState('user')
   const setFilter = useFilterNav()
+  const spikesView = useInView()
+  const consumersView = useInView()
+  const burstView = useInView()
   const feed = useApi<AnomalyFeedRow[]>('/api/genai/anomaly-feed')
-  const costSpikes = useApi<ScorePoint[]>('/api/genai/cost-anomaly-timeseries')
-  const topConsumers = useApi<TopConsumerRow[]>('/api/ops/top-consumers')
-  const burst = useApi<BurstRow[]>('/api/customers/burst')
+  const costSpikes = useApi<ScorePoint[]>('/api/genai/cost-anomaly-timeseries', undefined, { enabled: spikesView.inView })
+  const topConsumers = useApi<TopConsumerRow[]>('/api/ops/top-consumers', undefined, { enabled: consumersView.inView })
+  const burst = useApi<BurstRow[]>('/api/customers/burst', undefined, { enabled: burstView.inView })
 
   const rows = feed.data ?? []
   const worst = rows.reduce((m, r) => Math.max(m, r.score), 0)
@@ -217,7 +220,7 @@ export function Anomalies() {
 
       <TokenChart className="lg:col-span-2" />
 
-      <Panel title="Spend Spikes" sub="Cost per interval; markers flag spend ≥ 3σ above the rolling baseline" className="lg:col-span-2">
+      <Panel ref={spikesView.ref} title="Spend Spikes" sub="Cost per interval; markers flag spend ≥ 3σ above the rolling baseline" className="lg:col-span-2">
         <SpikeLine points={costSpikes.data} yFmt={fmtCost} color={CHART.warning} label="Cost" />
       </Panel>
 
@@ -299,7 +302,7 @@ export function Anomalies() {
         )}
       </Panel>
 
-      <Panel title="Top Consumers" sub="Heaviest users by token volume — click a row to filter to them">
+      <Panel ref={consumersView.ref} title="Top Consumers" sub="Heaviest users by token volume — click a row to filter to them">
         {topConsumers.firstLoad ? (
           <PanelLoading />
         ) : (topConsumers.data ?? []).length === 0 ? (
@@ -315,7 +318,7 @@ export function Anomalies() {
         )}
       </Panel>
 
-      <Panel title="Request Bursts" sub="Peak requests/min per user — a runaway agent loop spikes here · click a row to filter">
+      <Panel ref={burstView.ref} title="Request Bursts" sub="Peak requests/min per user — a runaway agent loop spikes here · click a row to filter">
         {burst.firstLoad ? (
           <PanelLoading />
         ) : (burst.data ?? []).length === 0 ? (

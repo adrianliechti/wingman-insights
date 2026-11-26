@@ -39,17 +39,34 @@ func main() {
 		// Keep the directory and its in-DB mirror fresh. Queries resolve
 		// identities by JOINing the directory table (not per-row Lookup), so the
 		// table must be re-materialized after each refresh — nothing else drives
-		// it. Warm both once at startup, then re-sync on an interval.
+		// it. The last synced table seeds the in-memory snapshot (before serving,
+		// so early lookups don't start a crawl), and Graph is only crawled once
+		// that snapshot is older than the refresh interval.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		recs, synced, err := s.DirectorySnapshot(ctx)
+		cancel()
+		if err != nil {
+			log.Printf("directory: load persisted snapshot failed: %v", err)
+		} else {
+			dir.Seed(recs, synced)
+		}
 		go func() {
 			sync := func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 				defer cancel()
-				if err := dir.Refresh(ctx); err != nil {
-					log.Printf("directory: refresh failed: %v", err)
-					return
+				if dir.Stale() {
+					if err := dir.Refresh(ctx); err != nil {
+						log.Printf("directory: refresh failed: %v", err)
+						return
+					}
 				}
-				if err := s.SyncDirectory(ctx); err != nil {
-					log.Printf("directory: table sync failed: %v", err)
+				// Also catches refreshes that a stale Lookup started in the background.
+				if at := dir.LoadedAt(); at.After(synced) {
+					if err := s.SyncDirectory(ctx); err != nil {
+						log.Printf("directory: table sync failed: %v", err)
+						return
+					}
+					synced = at
 				}
 			}
 			sync()

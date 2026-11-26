@@ -1,4 +1,4 @@
-import { useApi, useDash, useFilterNav, usePrevRange } from '../dash'
+import { useApi, useDash, useFilterNav, useInView, usePrevRange } from '../dash'
 import type {
   AppAdoptionRow,
   CohortCell,
@@ -199,16 +199,28 @@ function CustomerEngagement() {
   const interactionsPrev = useApi<{ count: number }>('/api/product/interactions', prev)
   const sessions = useApi<SessionStats>('/api/product/session-stats')
   const sessionsPrev = useApi<SessionStats>('/api/product/session-stats', prev)
-  const newReturning = useApi<TimeseriesPoint[]>('/api/customers/new-vs-returning')
-  const sessionSeries = useApi<TimeseriesPoint[]>('/api/product/sessions-timeseries')
-  const cohort = useApi<CohortCell[]>('/api/customers/cohort-retention')
-  const segments = useApi<UserSegmentRow[]>('/api/customers/segments')
-  const modelPref = useApi<ModelPreferenceRow[]>('/api/customers/model-preference')
-  const modelMix = useApi<TimeseriesPoint[]>('/api/product/model-mix')
-  const operationMix = useApi<TimeseriesPoint[]>('/api/product/operation-mix')
-  const tokensPerRequest = useApi<TimeseriesPoint[]>('/api/product/tokens-per-request')
-  const appAdoption = useApi<AppAdoptionRow[]>('/api/customers/app-adoption')
-  const userStats = useApi<UserStatRow[]>('/api/customers/user-stats')
+  const v = {
+    newReturning: useInView(),
+    sessionSeries: useInView(),
+    cohort: useInView(),
+    segments: useInView(),
+    modelPref: useInView(),
+    modelMix: useInView(),
+    operationMix: useInView(),
+    tokensPerRequest: useInView(),
+    appAdoption: useInView(),
+    userStats: useInView(),
+  }
+  const newReturning = useApi<TimeseriesPoint[]>('/api/customers/new-vs-returning', undefined, { enabled: v.newReturning.inView })
+  const sessionSeries = useApi<TimeseriesPoint[]>('/api/product/sessions-timeseries', undefined, { enabled: v.sessionSeries.inView })
+  const cohort = useApi<CohortCell[]>('/api/customers/cohort-retention', undefined, { enabled: v.cohort.inView })
+  const segments = useApi<UserSegmentRow[]>('/api/customers/segments', undefined, { enabled: v.segments.inView })
+  const modelPref = useApi<ModelPreferenceRow[]>('/api/customers/model-preference', undefined, { enabled: v.modelPref.inView })
+  const modelMix = useApi<TimeseriesPoint[]>('/api/product/model-mix', undefined, { enabled: v.modelMix.inView })
+  const operationMix = useApi<TimeseriesPoint[]>('/api/product/operation-mix', undefined, { enabled: v.operationMix.inView })
+  const tokensPerRequest = useApi<TimeseriesPoint[]>('/api/product/tokens-per-request', undefined, { enabled: v.tokensPerRequest.inView })
+  const appAdoption = useApi<AppAdoptionRow[]>('/api/customers/app-adoption', undefined, { enabled: v.appAdoption.inView })
+  const userStats = useApi<UserStatRow[]>('/api/customers/user-stats', undefined, { enabled: v.userStats.inView })
 
   const sessionsEmpty = !sessionSeries.loading && (sessionSeries.data ?? []).length === 0
   const avgInteractionsPerUser =
@@ -251,11 +263,11 @@ function CustomerEngagement() {
         />
       </div>
 
-      <Panel title="Active Users" sub="New vs. returning users per interval">
+      <Panel ref={v.newReturning.ref} title="Active Users" sub="New vs. returning users per interval">
         <TimeseriesPanel points={newReturning.data} spanMs={spanMs} specs={NEW_RETURNING_SPECS} stacked loading={newReturning.loading} />
       </Panel>
 
-      <Panel title="Sessions" sub="Distinct conversations per interval">
+      <Panel ref={v.sessionSeries.ref} title="Sessions" sub="Distinct conversations per interval">
         {sessionsEmpty ? (
           <PanelMessage>Needs gen_ai.conversation.id from the gateway</PanelMessage>
         ) : (
@@ -269,6 +281,7 @@ function CustomerEngagement() {
       </Panel>
 
       <Panel
+        ref={v.cohort.ref}
         title="Cohort Retention"
         sub="Share of each weekly signup cohort still active N weeks later (fixed 12-week lookback)"
         className="lg:col-span-2"
@@ -282,7 +295,7 @@ function CustomerEngagement() {
         )}
       </Panel>
 
-      <Panel title="Engagement Segments" sub="Users by request frequency, with their share of spend">
+      <Panel ref={v.segments.ref} title="Engagement Segments" sub="Users by request frequency, with their share of spend">
         {segments.firstLoad ? (
           <PanelLoading />
         ) : (
@@ -292,7 +305,7 @@ function CustomerEngagement() {
         )}
       </Panel>
 
-      <Panel title="Model Preference by Segment" sub="Token volume by model — do power users pick premium models?">
+      <Panel ref={v.modelPref.ref} title="Model Preference by Segment" sub="Token volume by model — do power users pick premium models?">
         {modelPref.firstLoad ? (
           <PanelLoading />
         ) : (
@@ -302,19 +315,20 @@ function CustomerEngagement() {
         )}
       </Panel>
 
-      <Panel title="Model Mix" sub="Token volume per model — which models win over time" className="lg:col-span-2">
+      <Panel ref={v.modelMix.ref} title="Model Mix" sub="Token volume per model — which models win over time" className="lg:col-span-2">
         <TimeseriesPanel points={modelMix.data} spanMs={spanMs} yFmt={fmtTokens} stacked loading={modelMix.loading} />
       </Panel>
 
-      <Panel title="Feature Adoption" sub="Requests per operation type">
+      <Panel ref={v.operationMix.ref} title="Feature Adoption" sub="Requests per operation type">
         <TimeseriesPanel points={operationMix.data} spanMs={spanMs} yFmt={fmtTokens} stacked loading={operationMix.loading} />
       </Panel>
 
-      <Panel title="Context Growth" sub="Average tokens per request">
+      <Panel ref={v.tokensPerRequest.ref} title="Context Growth" sub="Average tokens per request">
         <TimeseriesPanel points={tokensPerRequest.data} spanMs={spanMs} specs={TOKEN_AVG_SPECS} yFmt={fmtTokens} loading={tokensPerRequest.loading} />
       </Panel>
 
       <Panel
+        ref={v.appAdoption.ref}
         title="Application Adoption"
         sub="Reach and spend per application (service.peer.name) · click a row to filter"
         className="lg:col-span-2"
@@ -335,6 +349,7 @@ function CustomerEngagement() {
       </Panel>
 
       <Panel
+        ref={v.userStats.ref}
         title="Users"
         sub="Per-user activity, engagement segment and spend · click a row to filter"
         className="lg:col-span-2"

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { CircleCheck, Info } from 'lucide-react'
-import { useApi, useDash, useFilterNav } from '../dash'
+import { useApi, useDash, useFilterNav, useInView } from '../dash'
 import type {
   ClassificationDepartmentRow,
   ClassificationDepartmentTopicCell,
@@ -430,12 +430,26 @@ export function Classification() {
   const noTopics = loaded && categories.length === 0
   const empty = loaded && (summary.data ?? []).length === 0
 
-  const topicSeries = useApi<TimeseriesPoint[]>(noTopics ? null : '/api/classification/topic-timeseries')
+  const topicSeriesView = useInView()
+  const deptTopicsView = useInView()
+  const riskSeriesView = useInView()
+  const matrixView = useInView()
+  const topicSeries = useApi<TimeseriesPoint[]>(noTopics ? null : '/api/classification/topic-timeseries', undefined, {
+    enabled: topicSeriesView.inView,
+  })
   const deptTopics = useApi<ClassificationDepartmentTopicCell[]>(
     noTopics ? null : '/api/classification/department-topics',
+    undefined,
+    { enabled: deptTopicsView.inView },
   )
-  const riskSeries = useApi<TimeseriesPoint[]>(noRisks ? null : '/api/classification/risk-timeseries')
-  const matrix = useApi<ClassificationMatrixCell[]>(noRisks || !stats.data?.conversations ? null : '/api/classification/matrix')
+  const riskSeries = useApi<TimeseriesPoint[]>(noRisks ? null : '/api/classification/risk-timeseries', undefined, {
+    enabled: riskSeriesView.inView,
+  })
+  const matrix = useApi<ClassificationMatrixCell[]>(
+    noRisks || !stats.data?.conversations ? null : '/api/classification/matrix',
+    undefined,
+    { enabled: matrixView.inView },
+  )
   const departments = useApi<ClassificationDepartmentRow[]>(
     noRisks ? null : '/api/classification/departments',
   )
@@ -553,6 +567,7 @@ export function Classification() {
 
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
             <Panel
+              ref={topicSeriesView.ref}
               title="Topics over time"
               sub="Classified prompts per interval, stacked by topic"
             >
@@ -584,6 +599,7 @@ export function Classification() {
             </Panel>
 
             <Panel
+              ref={deptTopicsView.ref}
               title="Topics by department"
               sub="Every active department, compared by topic share — search any team or rank by a topic"
               className="lg:col-span-2"
@@ -628,6 +644,7 @@ export function Classification() {
 
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
             <Panel
+              ref={riskSeriesView.ref}
               title="Risk triggers over time"
               sub="Matched risks per interval — spikes point at the risk that caused them"
               className="lg:col-span-2"
@@ -716,6 +733,7 @@ export function Classification() {
 
             {conversations > 0 && (
               <Panel
+                ref={matrixView.ref}
                 title="Topics vs risks"
                 sub="Conversations grouped by dominant topic (prompt count in brackets), shaded by triggers per 100 of those prompts"
                 className="lg:col-span-2"

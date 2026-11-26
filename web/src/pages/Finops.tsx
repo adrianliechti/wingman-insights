@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { Download } from 'lucide-react'
-import { useApi, useDash, useFilterNav, usePrevRange } from '../dash'
+import { useApi, useDash, useFilterNav, useInView, usePrevRange } from '../dash'
 import { apiUrl } from '../api'
 import type { BudgetResponse, ContextBucketRow, CostRow, TimeseriesPoint } from '../types'
 import { AppCell, KindBadge, UserCell, userLabel } from '../components/UserCell'
@@ -336,9 +336,11 @@ export function Finops() {
   const breakdown = useApi<CostRow[]>('/api/genai/costs', { group_by: 'none' })
   const byModelPrev = useApi<CostRow[]>('/api/genai/costs', { group_by: 'model', ...prev })
   const budget = useApi<BudgetResponse>('/api/finops/budget')
-  const trend = useApi<TimeseriesPoint[]>('/api/finops/cost-timeseries', { by: spendBy })
-  const tokenTrend = useApi<TimeseriesPoint[]>('/api/finops/token-timeseries', { by: spendBy })
-  const contextHist = useApi<ContextBucketRow[]>('/api/finops/context-histogram')
+  const trendView = useInView()
+  const contextView = useInView()
+  const trend = useApi<TimeseriesPoint[]>('/api/finops/cost-timeseries', { by: spendBy }, { enabled: trendView.inView && trendMetric === 'cost' })
+  const tokenTrend = useApi<TimeseriesPoint[]>('/api/finops/token-timeseries', { by: spendBy }, { enabled: trendView.inView && trendMetric === 'tokens' })
+  const contextHist = useApi<ContextBucketRow[]>('/api/finops/context-histogram', undefined, { enabled: contextView.inView })
 
   const rows = useMemo(() => breakdown.data ?? [], [breakdown.data])
   const byUser = useMemo(() => costsByUser(rows), [rows])
@@ -395,6 +397,7 @@ export function Finops() {
       />
 
       <Panel
+        ref={trendView.ref}
         title="Spend over time"
         sub={`${trendMetric === 'cost' ? 'Cost' : 'Tokens'} per interval, stacked by ${spendBy}${
           trendMetric === 'tokens' ? ' · includes unpriced models' : ''
@@ -416,6 +419,7 @@ export function Finops() {
       </Panel>
 
       <Panel
+        ref={contextView.ref}
         title="Context Size"
         sub="LLM calls by prompt size (input tokens per call) · bins above 200k / 272k bill at long-context rates on tiered models"
       >

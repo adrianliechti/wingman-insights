@@ -1,5 +1,5 @@
 import { CircleCheck } from 'lucide-react'
-import { useApi, useDash } from '../dash'
+import { useApi, useDash, useInView } from '../dash'
 import { opsViews, resolveView } from '../nav'
 import type { HTTPErrorsByCodeRow, HTTPSummaryRow, TimeseriesPoint, ToolStatRow } from '../types'
 import { Panel, PanelLoading, PanelMessage, Stale } from '../components/Panel'
@@ -106,19 +106,30 @@ export function Operations() {
 
 function OperationsMetrics() {
   const { spanMs } = useDash()
-  const percentiles = useApi<TimeseriesPoint[]>('/api/ops/latency-percentiles')
-  const ttfc = useApi<TimeseriesPoint[]>('/api/ops/ttfc-timeseries')
-  const throughput = useApi<TimeseriesPoint[]>('/api/ops/throughput')
-  const errorRate = useApi<TimeseriesPoint[]>('/api/ops/error-rate')
-  const tools = useApi<ToolStatRow[]>('/api/ops/tools')
-  const httpRequests = useApi<TimeseriesPoint[]>('/api/http/requests-timeseries')
-  const httpLatency = useApi<TimeseriesPoint[]>('/api/http/timeseries')
-  const httpErrorsByCode = useApi<HTTPErrorsByCodeRow[]>('/api/http/errors-by-code')
-  const httpSummary = useApi<HTTPSummaryRow[]>('/api/http/summary')
+  const v = {
+    percentiles: useInView(),
+    errorRate: useInView(),
+    ttfc: useInView(),
+    throughput: useInView(),
+    httpRequests: useInView(),
+    httpLatency: useInView(),
+    httpErrorsByCode: useInView(),
+    tools: useInView(),
+    httpSummary: useInView(),
+  }
+  const percentiles = useApi<TimeseriesPoint[]>('/api/ops/latency-percentiles', undefined, { enabled: v.percentiles.inView })
+  const ttfc = useApi<TimeseriesPoint[]>('/api/ops/ttfc-timeseries', undefined, { enabled: v.ttfc.inView })
+  const throughput = useApi<TimeseriesPoint[]>('/api/ops/throughput', undefined, { enabled: v.throughput.inView })
+  const errorRate = useApi<TimeseriesPoint[]>('/api/ops/error-rate', undefined, { enabled: v.errorRate.inView })
+  const tools = useApi<ToolStatRow[]>('/api/ops/tools', undefined, { enabled: v.tools.inView })
+  const httpRequests = useApi<TimeseriesPoint[]>('/api/http/requests-timeseries', undefined, { enabled: v.httpRequests.inView })
+  const httpLatency = useApi<TimeseriesPoint[]>('/api/http/timeseries', undefined, { enabled: v.httpLatency.inView })
+  const httpErrorsByCode = useApi<HTTPErrorsByCodeRow[]>('/api/http/errors-by-code', undefined, { enabled: v.httpErrorsByCode.inView })
+  const httpSummary = useApi<HTTPSummaryRow[]>('/api/http/summary', undefined, { enabled: v.httpSummary.inView })
 
   return (
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-      <Panel title="Latency Percentiles" sub="Per-request durations from spans">
+      <Panel ref={v.percentiles.ref} title="Latency Percentiles" sub="Per-request durations from spans">
         <TimeseriesPanel
           points={percentiles.data}
           spanMs={spanMs}
@@ -128,7 +139,7 @@ function OperationsMetrics() {
         />
       </Panel>
 
-      <Panel title="Error Rate" sub="Share of failed GenAI operations">
+      <Panel ref={v.errorRate.ref} title="Error Rate" sub="Share of failed GenAI operations">
         <TimeseriesPanel
           points={errorRate.data}
           spanMs={spanMs}
@@ -139,11 +150,12 @@ function OperationsMetrics() {
         />
       </Panel>
 
-      <Panel title="Time to First Chunk" sub="Streaming responsiveness per model">
+      <Panel ref={v.ttfc.ref} title="Time to First Chunk" sub="Streaming responsiveness per model">
         <TimeseriesPanel points={ttfc.data} spanMs={spanMs} yFmt={(v) => fmtDuration(v)} loading={ttfc.loading} />
       </Panel>
 
       <Panel
+        ref={v.throughput.ref}
         title="Throughput"
         sub="Output tokens per second of model time"
         action={<AvgPeak stats={avgPeak(throughput.data)} fmt={(v) => fmtTokens(v) + '/s'} />}
@@ -158,6 +170,7 @@ function OperationsMetrics() {
       </Panel>
 
       <Panel
+        ref={v.httpRequests.ref}
         title="HTTP Requests"
         sub="Inbound and outbound requests per interval"
         className="lg:col-span-2"
@@ -172,7 +185,7 @@ function OperationsMetrics() {
         />
       </Panel>
 
-      <Panel title="HTTP Latency" sub="Average request duration">
+      <Panel ref={v.httpLatency.ref} title="HTTP Latency" sub="Average request duration">
         <TimeseriesPanel
           points={httpLatency.data}
           spanMs={spanMs}
@@ -182,7 +195,7 @@ function OperationsMetrics() {
         />
       </Panel>
 
-      <Panel title="HTTP Errors by Status Code">
+      <Panel ref={v.httpErrorsByCode.ref} title="HTTP Errors by Status Code">
         {httpErrorsByCode.firstLoad ? (
           <PanelLoading />
         ) : (httpErrorsByCode.data ?? []).length === 0 ? (
@@ -205,7 +218,7 @@ function OperationsMetrics() {
         )}
       </Panel>
 
-      <Panel title="Tools" sub="execute_tool spans per tool">
+      <Panel ref={v.tools.ref} title="Tools" sub="execute_tool spans per tool">
         {tools.firstLoad ? (
           <PanelLoading />
         ) : (tools.data ?? []).length === 0 ? (
@@ -218,7 +231,7 @@ function OperationsMetrics() {
         )}
       </Panel>
 
-      <Panel title="Routes" sub="Latency and error rate per route" className="lg:col-span-2">
+      <Panel ref={v.httpSummary.ref} title="Routes" sub="Latency and error rate per route" className="lg:col-span-2">
         {httpSummary.firstLoad ? (
           <PanelLoading />
         ) : (httpSummary.data ?? []).length === 0 ? (

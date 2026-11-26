@@ -726,3 +726,40 @@ func TestDepartmentPrefixEscapesWildcards(t *testing.T) {
 		t.Errorf("prefix 'a_' matched %+v, want only ua (a_b) — '_' must be literal", rows)
 	}
 }
+
+func TestDirectorySnapshotRoundTrip(t *testing.T) {
+	t.Setenv("INSIGHTS_DB_PATH", filepath.Join(t.TempDir(), "insights.db"))
+	t.Setenv("INSIGHTS_DB_MEMORY_LIMIT", "512MB")
+	s, err := New()
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	recs, at, err := s.DirectorySnapshot(ctx)
+	if err != nil || len(recs) != 0 || !at.IsZero() {
+		t.Fatalf("empty snapshot = %d recs, %v, %v; want none", len(recs), at, err)
+	}
+
+	before := time.Now().Add(-time.Second)
+	s.SetDirectory(mappingStub{})
+	if err := s.SyncDirectory(ctx); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	recs, at, err = s.DirectorySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if len(recs) != 5 {
+		t.Errorf("got %d records, want 5", len(recs))
+	}
+	if at.Before(before) {
+		t.Errorf("synced at %v, want after %v", at, before)
+	}
+	for _, r := range recs {
+		if r.Alias == "alice@corp.com" && (r.ID != "alice-obj" || r.Department != "Eng" || r.Kind != directory.KindUser) {
+			t.Errorf("alice record = %+v", r)
+		}
+	}
+}

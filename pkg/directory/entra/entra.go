@@ -116,6 +116,9 @@ type Directory struct {
 	refMu       sync.Mutex
 	refreshing  bool
 	lastAttempt time.Time
+
+	// crawlMu serializes Refresh so concurrent callers share one Graph crawl.
+	crawlMu sync.Mutex
 }
 
 var (
@@ -174,7 +177,7 @@ func FromEnv() (d *Directory, ok bool) {
 // start, the stale snapshot otherwise) without blocking.
 func (d *Directory) Lookup(id string) (directory.Identity, bool) {
 	s := d.snap.Load()
-	if s == nil || time.Since(s.loadedAt) >= d.cfg.RefreshInterval {
+	if d.Stale() {
 		d.maybeRefresh()
 	}
 	if s == nil {
@@ -182,6 +185,41 @@ func (d *Directory) Lookup(id string) (directory.Identity, bool) {
 	}
 	idt, ok := s.byKey[directory.NormalizeKey(id)]
 	return idt, ok
+}
+
+// Stale reports whether no snapshot is loaded or it is older than RefreshInterval.
+func (d *Directory) Stale() bool {
+	s := d.snap.Load()
+	return s == nil || time.Since(s.loadedAt) >= d.cfg.RefreshInterval
+}
+
+// LoadedAt returns when the current snapshot was loaded; zero if none has.
+func (d *Directory) LoadedAt() time.Time {
+	if s := d.snap.Load(); s != nil {
+		return s.loadedAt
+	}
+	return time.Time{}
+}
+
+// Seed publishes previously persisted records as the snapshot, stamped
+// loadedAt, so a restart serves the last known directory instead of waiting on
+// a full Graph crawl. It is a no-op once a snapshot has loaded.
+func (d *Directory) Seed(records []directory.Record, loadedAt time.Time) {
+	if len(records) == 0 {
+		return
+	}
+	byKey := make(map[string]directory.Identity, len(records))
+	for _, r := range records {
+		put(byKey, r.Alias, directory.Identity{
+			ID:         r.ID,
+			Name:       r.Name,
+			Kind:       r.Kind,
+			Department: r.Department,
+			Location:   r.Location,
+			Username:   r.Username,
+		}, true)
+	}
+	d.snap.CompareAndSwap(nil, &snapshot{byKey: byKey, loadedAt: loadedAt})
 }
 
 // maybeRefresh starts a background refresh unless one is already running or the
@@ -212,18 +250,48 @@ func (d *Directory) maybeRefresh() {
 
 // Refresh performs a full directory load and atomically publishes a new
 // snapshot. It is safe to call directly to warm the cache at startup; lookups
-// otherwise drive it automatically.
+// otherwise drive it automatically. A call that waited on a concurrent crawl
+// reuses its result instead of crawling again.
 func (d *Directory) Refresh(ctx context.Context) error {
+	start := time.Now()
+	d.crawlMu.Lock()
+	defer d.crawlMu.Unlock()
+	if s := d.snap.Load(); s != nil && s.loadedAt.After(start) {
+		return nil
+	}
+
 	tok, err := d.accessToken(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire token: %w", err)
 	}
+
+	// Users and service principals are independent collections; crawl both at once.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	byKey := make(map[string]directory.Identity)
-	if err := d.loadUsers(ctx, tok, byKey); err != nil {
-		return fmt.Errorf("list users: %w", err)
+	spKeys := make(map[string]directory.Identity)
+	var userErr, spErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if userErr = d.loadUsers(ctx, tok, byKey); userErr != nil {
+			cancel()
+		}
+	})
+	wg.Go(func() {
+		if spErr = d.loadServicePrincipals(ctx, tok, spKeys); spErr != nil {
+			cancel()
+		}
+	})
+	wg.Wait()
+	if userErr != nil {
+		return fmt.Errorf("list users: %w", userErr)
 	}
-	if err := d.loadServicePrincipals(ctx, tok, byKey); err != nil {
-		return fmt.Errorf("list service principals: %w", err)
+	if spErr != nil {
+		return fmt.Errorf("list service principals: %w", spErr)
+	}
+	// Service principal keys are primary and overwrite, as when loaded after users.
+	for k, v := range spKeys {
+		byKey[k] = v
 	}
 	d.snap.Store(&snapshot{byKey: byKey, loadedAt: time.Now()})
 	return nil

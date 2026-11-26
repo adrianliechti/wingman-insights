@@ -353,3 +353,46 @@ func TestSMTPAddress(t *testing.T) {
 		}
 	}
 }
+
+func TestSeedServesWithoutGraph(t *testing.T) {
+	var tokenCalls atomic.Int32
+	srv := fakeGraph(t, &tokenCalls)
+	defer srv.Close()
+
+	d := testDirectory(t, srv)
+	d.Seed([]directory.Record{
+		{Alias: "Carol@Contoso.com", ID: "c-obj", Name: "Carol", Kind: directory.KindUser},
+	}, time.Now().Add(-time.Minute))
+
+	if d.Stale() {
+		t.Fatal("fresh seed reported stale")
+	}
+	idt, ok := d.Lookup("carol@contoso.com")
+	if !ok || idt.Name != "Carol" {
+		t.Fatalf("Lookup after seed = %+v, %v; want Carol", idt, ok)
+	}
+	if n := tokenCalls.Load(); n != 0 {
+		t.Errorf("fresh seed hit Graph (%d token calls)", n)
+	}
+
+	// A loaded snapshot wins over a later seed.
+	if err := d.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	d.Seed([]directory.Record{{Alias: "x", ID: "x"}}, time.Now())
+	if _, ok := d.Lookup("alice@contoso.com"); !ok {
+		t.Error("Seed replaced a loaded snapshot")
+	}
+}
+
+func TestSeedOldIsStale(t *testing.T) {
+	var tokenCalls atomic.Int32
+	srv := fakeGraph(t, &tokenCalls)
+	defer srv.Close()
+
+	d := testDirectory(t, srv)
+	d.Seed([]directory.Record{{Alias: "c-obj", ID: "c-obj"}}, time.Now().Add(-7*time.Hour))
+	if !d.Stale() {
+		t.Fatal("old seed not reported stale")
+	}
+}

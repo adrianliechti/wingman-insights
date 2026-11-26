@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"sort"
+	"strings"
 	"time"
 
 	"insights/internal/pricing"
@@ -549,11 +550,15 @@ func (s *Store) backfillSpanCost(ctx context.Context) error {
 
 func sortCostRows(rows []CostRow) {
 	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].TotalCost != rows[j].TotalCost {
-			return rows[i].TotalCost > rows[j].TotalCost
+		a, b := rows[i], rows[j]
+		if a.TotalCost != b.TotalCost {
+			return a.TotalCost > b.TotalCost
 		}
-		ti := rows[i].InputTokens + rows[i].OutputTokens
-		tj := rows[j].InputTokens + rows[j].OutputTokens
-		return ti > tj
+		if ta, tb := a.InputTokens+a.OutputTokens, b.InputTokens+b.OutputTokens; ta != tb {
+			return ta > tb
+		}
+		// Grouping keys break remaining ties so exports are reproducible.
+		return strings.Join([]string{a.ID, a.AppID, a.ProviderName, a.RequestModel, a.Department, a.Location}, "\x00") <
+			strings.Join([]string{b.ID, b.AppID, b.ProviderName, b.RequestModel, b.Department, b.Location}, "\x00")
 	})
 }

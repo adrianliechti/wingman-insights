@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"time"
@@ -94,6 +95,35 @@ func (s *Store) SyncDirectory(ctx context.Context) error {
 		return fmt.Errorf("deactivate stale directory rows: %w", err)
 	}
 	return tx.Commit()
+}
+
+// DirectorySnapshot returns the active rows of the persisted directory table and
+// when they were last synced, so a backend can warm its cache after a restart.
+func (s *Store) DirectorySnapshot(ctx context.Context) ([]directory.Record, time.Time, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT alias, COALESCE(id, ''), COALESCE(name, ''), COALESCE(kind, ''),
+			COALESCE(department, ''), COALESCE(location, ''), COALESCE(username, ''), last_seen
+		FROM directory WHERE active`)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer rows.Close()
+	var recs []directory.Record
+	var latest time.Time
+	for rows.Next() {
+		var r directory.Record
+		var kind string
+		var seen sql.NullTime
+		if err := rows.Scan(&r.Alias, &r.ID, &r.Name, &kind, &r.Department, &r.Location, &r.Username, &seen); err != nil {
+			return nil, time.Time{}, err
+		}
+		r.Kind = directory.Kind(kind)
+		if seen.Valid && seen.Time.After(latest) {
+			latest = seen.Time
+		}
+		recs = append(recs, r)
+	}
+	return recs, latest, rows.Err()
 }
 
 // resolved holds SQL fragments that resolve a telemetry table's raw id/email
